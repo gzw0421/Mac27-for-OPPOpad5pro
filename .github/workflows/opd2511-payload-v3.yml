@@ -1,0 +1,232 @@
+name: OPD2511 Payload and Boot Image (v3 with UEFI Mu_Basecore tools)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-26-intel
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout upstream OPD2511 patchset (m24b)
+        uses: actions/checkout@v4
+        with:
+          repository: ly666hhh/Mac27-for-OPPOpad5pro
+          ref: m24b/native-metal-46e522a
+          path: opd2511-repo
+
+      - name: Download v13 kernel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: opd2511-kernel-build-intel-v13-1
+          run-id: 52845706666
+          repository: ${{ github.repository }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: dl_kernel
+
+      - name: Download 12GB UEFI firmware artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: opd2511-uefi-12gb-v1-1
+          run-id: 52846365763
+          repository: ${{ github.repository }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: dl_uefi
+
+      - name: Download v9 macOS runtime artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: opd2511-phase7-macos-runtime
+          run-id: 52820137835
+          repository: ${{ github.repository }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: dl_runtime
+
+      - name: Checkout UEFI sources for BootShim and mkbootimg
+        uses: actions/checkout@v4
+        with:
+          repository: zhangxucheng018/uefi-opd2511
+          ref: opd2511
+          path: uefi
+          submodules: recursive
+
+      - name: Install macOS payload tools
+        run: |
+          set -eux
+          LLVM_PREFIX="$(brew --prefix llvm@20)"
+          echo "LLVM_PREFIX=$LLVM_PREFIX"
+          if [ ! -e /usr/local/opt/llvm ]; then ln -s "$LLVM_PREFIX" /usr/local/opt/llvm; fi
+          printf '%s\n' "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
+          export PATH="$LLVM_PREFIX/bin:$PATH"
+          brew install bison mtools dtc unifdef
+          which bison mformat dtc llvm-objcopy llvm-nm clang make
+
+      - name: Clone pinned UniXNU and UniXNU-iceland
+        run: |
+          set -eux
+          mkdir -p ws
+          UNIXNU_SHA="5bb44887521c316c5a902a720c4595838be56db2"
+          ICELAND_SHA="4600ec2a65bd16abdb7c97958afa62559ac1cc14"
+          git init ws/UniXNU
+          git -C ws/UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
+          git -C ws/UniXNU fetch --depth 1 origin "$UNIXNU_SHA"
+          git -C ws/UniXNU checkout --detach FETCH_HEAD
+          test "$(git -C ws/UniXNU rev-parse HEAD)" = "$UNIXNU_SHA"
+          git -C ws/UniXNU submodule update --init --recursive --depth 1 || git -C ws/UniXNU submodule update --init --recursive
+          test -f ws/UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp
+          test -f ws/UniXNU/drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.inf
+          test -d ws/UniXNU/package/UniXNUPkg
+          if [ ! -d ws/UniXNU/drivers/NativeMetal/cpp ]; then
+            rm -rf ws/UniXNU/drivers/NativeMetal
+            git clone --depth 5 https://github.com/UniXNU/NativeMetal.git ws/UniXNU/drivers/NativeMetal
+          fi
+          git init ws/UniXNU-iceland
+          git -C ws/UniXNU-iceland remote add origin https://github.com/zhangxucheng018/UniXNU-iceland.git
+          git -C ws/UniXNU-iceland fetch --depth 1 origin "$ICELAND_SHA"
+          git -C ws/UniXNU-iceland checkout --detach FETCH_HEAD
+          test "$(git -C ws/UniXNU-iceland rev-parse HEAD)" = "$ICELAND_SHA"
+          cp -a opd2511-repo/UniXNU-sm8850-common ws/UniXNU-sm8850-common
+
+      - name: Apply author OPD2511 full Phase-6 device adaptations
+        run: |
+          set -euo pipefail
+          PATCH="$GITHUB_WORKSPACE/opd2511-repo/patches/phase6/unixnu-iceland-full.patch"
+          echo "Applying $PATCH ($(wc -c < "$PATCH") bytes)"
+          git -C ws/UniXNU-iceland apply --check "$PATCH"
+          git -C ws/UniXNU-iceland apply "$PATCH"
+          git -C ws/UniXNU-iceland status --short | head -n 50
+          H4K=$(git -C ws/UniXNU-iceland hash-object patches/xnu-12377/iceland-4k-39bit-va.patch)
+          HWL=$(git -C ws/UniXNU-iceland hash-object patches/xnu-12377/iceland-arm64e-ptmf-workloop.patch)
+          HUF=$(git -C ws/UniXNU-iceland hash-object patches/xnu-12377/iceland-board-ufs-pac.patch)
+          echo "rebased 4k blob: $H4K"
+          echo "rebased workloop blob: $HWL"
+          echo "adapted ufs blob: $HUF"
+          case "$H4K" in ebc3877*) ;; *) echo "ERROR: 4k patch blob mismatch"; exit 1;; esac
+          test "$HWL" = "2a8d3be1dc1095bf24aac9251d23b1e1d22372dc"
+          case "$HUF" in 5dc3a89*) ;; *) echo "ERROR: ufs patch blob mismatch"; exit 1;; esac
+          echo "Author OPD2511 device patch set applied and verified"
+
+      - name: Apply OPD2511 96 GiB board.toml and devicetree AAPL,phandle patches
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          dt = Path("ws/UniXNU/scripts/unixnu/devicetree.py")
+          s = dt.read_text()
+          old = "        elif key in U32:\n            properties.append((key, struct.pack('<I', entry.scalar(key))))"
+          new = "        elif key in U32:\n            val = struct.pack('<I', entry.scalar(key))\n            properties.append((key, val))\n            if key == 'phandle':\n                properties.append(('AAPL,phandle', val))"
+          if "'AAPL,phandle'" not in s and old in s:
+              dt.write_text(s.replace(old, new, 1))
+          bt = Path("ws/UniXNU-iceland/board.toml")
+          bs = bt.read_text()
+          bs = bs.replace("data_gib = 128", "data_gib = 64")
+          bs = bs.replace("first_lba = 45801216", "first_lba = 36687872")
+          bs = bs.replace("last_lba = 124444415", "last_lba = 61853690")
+          bt.write_text(bs)
+          Path("ws/UniXNU-iceland/feeds.toml").write_text(
+              '[[source]]\nname = "sm8850"\nkind = "soc"\nlocal = "../UniXNU-sm8850-common"\n'
+          )
+          tp = Path("ws/UniXNU/scripts/unixnu/tree.py")
+          ts = tp.read_text()
+          anchor = "    components.sync_outputs(ctx, modules)\n    return tree"
+          extra_link = (
+              "    for _extra in ('Adreno740', 'NativeMetal'):\n"
+              "        _src = ctx.root / 'drivers' / _extra\n"
+              "        if _src.is_dir() and not (tree / 'drivers' / _extra).exists():\n"
+              "            _link(_src, tree / 'drivers' / _extra)\n"
+              "    components.sync_outputs(ctx, modules)\n"
+              "    return tree"
+          )
+          assert anchor in ts
+          tp.write_text(ts.replace(anchor, extra_link, 1))
+          PY
+
+      - name: Select defconfig and assemble tree
+        working-directory: ws/UniXNU
+        run: |
+          set -o pipefail
+          ./unixnu defconfig -D ../UniXNU-iceland iceland_macos_defconfig 2>&1 | tee /tmp/opd2511-defconfig.log
+          ./unixnu tree -D ../UniXNU-iceland 2>&1 | tee /tmp/opd2511-tree.log
+
+      - name: Install prebuilt kernel and runtime inputs
+        run: |
+          set -eux
+          OUT="ws/UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos"
+          mkdir -p "$OUT/kernel" "$OUT/runtime"
+          test -f dl_kernel/kernel/kernel.macho
+          cp dl_kernel/kernel/kernel.macho "$OUT/kernel/kernel.macho"
+          cp -a dl_runtime/. "$OUT/runtime/"
+          test -f "$OUT/runtime/data.dbr"
+          test -f "$OUT/runtime/owner-trust.bundle"
+          test -f "$OUT/runtime/desktop-addon.bin"
+          file "$OUT/kernel/kernel.macho"
+          shasum -a 256 "$OUT/kernel/kernel.macho" "$OUT/runtime/data.dbr" "$OUT/runtime/owner-trust.bundle" "$OUT/runtime/desktop-addon.bin"
+
+      - name: Build TianoCompress from the UEFI Mu_Basecore checkout
+        run: |
+          set -eux
+          BASE="$GITHUB_WORKSPACE/uefi/Mu_Basecore/BaseTools/Source/C"
+          test -f "$GITHUB_WORKSPACE/uefi/Mu_Basecore/MdePkg/MdePkg.dec"
+          make -C "$BASE" -j"$(sysctl -n hw.ncpu)"
+          ls -l "$BASE/bin/TianoCompress"
+          printf '%s\n' "$BASE/bin" >> "$GITHUB_PATH"
+
+      - name: Build final macOS payload
+        working-directory: ws/UniXNU
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.OPD2511_UNIQUE_CHIP_ID }}
+        run: |
+          set -o pipefail
+          OUT="out/iceland/macos-27.3-26C5035r/iceland_macos"
+          ./unixnu build payload -D ../UniXNU-iceland \
+            --data-ramdisk "$PWD/$OUT/runtime/data.dbr" \
+            --owner-trust-cache "$PWD/$OUT/runtime/owner-trust.bundle" \
+            --gpu-addon "$PWD/$OUT/runtime/desktop-addon.bin" \
+            --kernel "$PWD/$OUT/kernel/kernel.macho" \
+            --uefi "$GITHUB_WORKSPACE/uefi" 2>&1 | tee /tmp/opd2511-payload.log
+          ls -lh "$OUT/payload/"
+
+      - name: Build final Android boot image
+        working-directory: ws/UniXNU
+        run: |
+          set -o pipefail
+          OUT="out/iceland/macos-27.3-26C5035r/iceland_macos"
+          ./unixnu bootimg -D ../UniXNU-iceland \
+            --uefi "$GITHUB_WORKSPACE/uefi" \
+            --fd "$GITHUB_WORKSPACE/dl_uefi/SILICIUM_UEFI.fd" \
+            --dtb "$PWD/$OUT/device-tree/hardware.dtb" \
+            --ramdisk "$PWD/$OUT/payload/payload.img" \
+            -o "$PWD/$OUT/boot/boot.img" 2>&1 | tee /tmp/opd2511-bootimg.log
+          file "$OUT/boot/boot.img"
+          shasum -a 256 "$OUT/boot/boot.img" "$OUT/payload/payload.img"
+          cat "$OUT/boot/boot.json"
+
+      - name: Stage boot image and reports
+        if: always()
+        run: |
+          mkdir -p final_out
+          OUT="ws/UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos"
+          for f in boot/boot.img boot/boot.json payload/payload.json payload/payload.img; do
+            if [ -f "$OUT/$f" ]; then cp "$OUT/$f" final_out/$(basename "$f"); fi
+          done
+          if [ -d "$OUT/logs" ]; then cp -a "$OUT/logs" final_out/logs || true; fi
+          for f in /tmp/opd2511-defconfig.log /tmp/opd2511-tree.log /tmp/opd2511-payload.log /tmp/opd2511-bootimg.log; do
+            if [ -f "$f" ]; then cp "$f" final_out/$(basename "$f"); fi
+          done
+          if [ -f dl_uefi/SILICIUM_UEFI.fd ]; then cp dl_uefi/SILICIUM_UEFI.fd final_out/SILICIUM_UEFI.fd; fi
+          ls -lh final_out
+          find final_out -maxdepth 1 -type f ! -name SHA256SUMS.txt -exec shasum -a 256 {} \; > final_out/SHA256SUMS.txt || true
+          cat final_out/SHA256SUMS.txt || true
+
+      - name: Upload final boot image and payload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opd2511-bootimg-v3
+          path: final_out/
+          if-no-files-found: warn
+          retention-days: 5
