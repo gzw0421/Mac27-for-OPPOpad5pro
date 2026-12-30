@@ -1,0 +1,134 @@
+name: OPD2511 UEFI Firmware (12GB memory map, Linux v1)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-uefi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout upstream OPD2511 patchset (m24b)
+        uses: actions/checkout@v4
+        with:
+          repository: ly666hhh/Mac27-for-OPPOpad5pro
+          ref: m24b/native-metal-46e522a
+          path: opd2511-repo
+
+      - name: Checkout OPD2511 UEFI sources and submodules
+        uses: actions/checkout@v4
+        with:
+          repository: zhangxucheng018/uefi-opd2511
+          ref: opd2511
+          path: uefi
+          submodules: recursive
+
+      - name: Install Linux UEFI build toolchain
+        run: |
+          set -eux
+          df -h
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential uuid-dev nasm lld clang llvm make git \
+            python3 python3-pip python3-venv gettext locales gnupg ca-certificates \
+            gcc-aarch64-linux-gnu device-tree-compiler flex bison mtools
+          python3 -m pip install --break-system-packages -r uefi/pip-requirements.txt
+          clang --version
+          ld.lld --version
+          aarch64-linux-gnu-gcc --version | head -n 1
+          df -h
+
+      - name: Clone pinned UniXNU and UniXNU-iceland
+        run: |
+          set -eux
+          mkdir -p ws
+          UNIXNU_SHA="5bb44887521c316c5a902a720c4595838be56db2"
+          ICELAND_SHA="4600ec2a65bd16abdb7c97958afa62559ac1cc14"
+          git init ws/UniXNU
+          git -C ws/UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
+          git -C ws/UniXNU fetch --depth 1 origin "$UNIXNU_SHA"
+          git -C ws/UniXNU checkout --detach FETCH_HEAD
+          test "$(git -C ws/UniXNU rev-parse HEAD)" = "$UNIXNU_SHA"
+          git -C ws/UniXNU submodule update --init --recursive --depth 1 || git -C ws/UniXNU submodule update --init --recursive
+          test -f ws/UniXNU/drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.inf
+          test -d ws/UniXNU/package/UniXNUPkg
+          git init ws/UniXNU-iceland
+          git -C ws/UniXNU-iceland remote add origin https://github.com/zhangxucheng018/UniXNU-iceland.git
+          git -C ws/UniXNU-iceland fetch --depth 1 origin "$ICELAND_SHA"
+          git -C ws/UniXNU-iceland checkout --detach FETCH_HEAD
+          test "$(git -C ws/UniXNU-iceland rev-parse HEAD)" = "$ICELAND_SHA"
+          cp -a opd2511-repo/UniXNU-sm8850-common ws/UniXNU-sm8850-common
+
+      - name: Apply author OPD2511 full Phase-6 device adaptations
+        run: |
+          set -euo pipefail
+          PATCH="$GITHUB_WORKSPACE/opd2511-repo/patches/phase6/unixnu-iceland-full.patch"
+          echo "Applying $PATCH ($(wc -c < "$PATCH") bytes)"
+          git -C ws/UniXNU-iceland apply --check "$PATCH"
+          git -C ws/UniXNU-iceland apply "$PATCH"
+          git -C ws/UniXNU-iceland status --short | head -n 50
+          echo "Author OPD2511 device patch set applied"
+
+      - name: Patch UEFI memory map for OPD2511 12GB
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("uefi/Platforms/OnePlus/icelandPkg/Library/MemoryMapLib/MemoryMapLib.c")
+          s = p.read_text()
+          low = '  {"DXE_Heap",           0xB00F0000, 0x131A0000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},\n'
+          if low not in s:
+              raise SystemExit("expected low DXE_Heap entry not found")
+          s = s.replace(low, "", 1)
+          start = s.index("  // High DDR Regions (64-bit")
+          end = s.index("  // Other Memory Regions", start)
+          high = (
+              "  // High DDR Regions (64-bit) for OPD2511 12GB: clean RAM ends at 0xAFFDBEFFF.\n"
+              "  // UEFI uses a 256 MiB high DDR heap; 64 MiB at the top is reserved for the payload.\n"
+              '  {"DXE_Heap",           0x8C0000000ULL, 0x10000000ULL, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},\n'
+              '  {"High_RAM",           0x8D0000000ULL, 0x220000000ULL, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},\n'
+              '  {"Payload_RAM",        0xAF0000000ULL, 0x04000000ULL, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},\n\n'
+          )
+          s = s[:start] + high + s[end:]
+          p.write_text(s)
+          print("Patched UEFI memory map for 12GB OPD2511")
+          PY
+          grep -n 'High_RAM\|DXE_Heap\|Payload_RAM' uefi/Platforms/OnePlus/icelandPkg/Library/MemoryMapLib/MemoryMapLib.c
+
+      - name: Assemble UniXNU tree and build UEFI firmware
+        working-directory: ws/UniXNU
+        env:
+          UNIXNU_UEFI: ${{ github.workspace }}/uefi
+          UNIXNU_EDK2: ${{ github.workspace }}/uefi/Mu_Basecore
+          UNIXNU_XNU_ARCH: arm64e
+          UNIXNU_IOS_VERSION: "27.0"
+        run: |
+          set -o pipefail
+          ./unixnu defconfig -D ../UniXNU-iceland iceland_macos_defconfig
+          ./unixnu tree -D ../UniXNU-iceland
+          ./unixnu build firmware -D ../UniXNU-iceland --uefi "$UNIXNU_UEFI" --edk2 "$UNIXNU_EDK2" 2>&1 | tee /tmp/opd2511-uefi-build.log
+          FD="$UNIXNU_UEFI/Build/icelandPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd"
+          ls -lh "$FD"
+          shasum -a 256 "$FD"
+
+      - name: Stage UEFI firmware and logs
+        if: always()
+        run: |
+          mkdir -p uefi_out
+          FD="uefi/Build/icelandPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd"
+          if [ -f "$FD" ]; then cp "$FD" uefi_out/SILICIUM_UEFI.fd; fi
+          if [ -f /tmp/opd2511-uefi-build.log ]; then cp /tmp/opd2511-uefi-build.log uefi_out/opd2511-uefi-build.console.log; fi
+          OUT="ws/UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos"
+          if [ -d "$OUT/logs" ]; then cp -a "$OUT/logs" uefi_out/logs || true; fi
+          if [ -f "$OUT/edk2-conf/target.txt" ]; then cp "$OUT/edk2-conf/target.txt" uefi_out/target.txt || true; fi
+          cp uefi/Platforms/OnePlus/icelandPkg/Library/MemoryMapLib/MemoryMapLib.c uefi_out/MemoryMapLib.c || true
+          find uefi_out -maxdepth 2 -type f -printf '%10s %p\n' | sort -nr | head -n 60 || true
+
+      - name: Upload UEFI firmware and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opd2511-uefi-12gb-v1-${{ github.run_number }}
+          path: uefi_out/
+          if-no-files-found: warn
+          retention-days: 7
