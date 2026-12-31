@@ -1,0 +1,537 @@
+name: OPD2511 v9 firmware and embedded payload boot image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+    - name: Checkout upstream OPD2511 patchset (m24b)
+      uses: actions/checkout@v4
+      with:
+        repository: ly666hhh/Mac27-for-OPPOpad5pro
+        ref: m24b/native-metal-46e522a
+        path: opd2511-repo
+    - name: Checkout OPD2511 UEFI sources and submodules
+      uses: actions/checkout@v4
+      with:
+        repository: zhangxucheng018/uefi-opd2511
+        ref: opd2511
+        path: uefi
+        submodules: recursive
+    - name: Install Linux UEFI build toolchain
+      run: |
+        set -eux
+        df -h
+        sudo apt-get update
+        sudo apt-get install -y \
+          build-essential uuid-dev nasm lld clang llvm make git \
+          python3 python3-pip python3-venv gettext locales gnupg ca-certificates \
+          gcc-aarch64-linux-gnu device-tree-compiler flex bison mtools
+        python3 -m pip install --break-system-packages -r uefi/pip-requirements.txt
+        clang --version
+        ld.lld --version
+        aarch64-linux-gnu-gcc --version | head -n 1
+        df -h
+    - name: Clone pinned UniXNU and UniXNU-iceland
+      run: |
+        set -eux
+        mkdir -p ws
+        UNIXNU_SHA="5bb44887521c316c5a902a720c4595838be56db2"
+        ICELAND_SHA="4600ec2a65bd16abdb7c97958afa62559ac1cc14"
+        git init ws/UniXNU
+        git -C ws/UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
+        git -C ws/UniXNU fetch --depth 1 origin "$UNIXNU_SHA"
+        git -C ws/UniXNU checkout --detach FETCH_HEAD
+        test "$(git -C ws/UniXNU rev-parse HEAD)" = "$UNIXNU_SHA"
+        git -C ws/UniXNU submodule update --init --recursive --depth 1 || git -C ws/UniXNU submodule update --init --recursive
+        test -f ws/UniXNU/drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.inf
+        test -d ws/UniXNU/package/UniXNUPkg
+        git init ws/UniXNU-iceland
+        git -C ws/UniXNU-iceland remote add origin https://github.com/zhangxucheng018/UniXNU-iceland.git
+        git -C ws/UniXNU-iceland fetch --depth 1 origin "$ICELAND_SHA"
+        git -C ws/UniXNU-iceland checkout --detach FETCH_HEAD
+        test "$(git -C ws/UniXNU-iceland rev-parse HEAD)" = "$ICELAND_SHA"
+        cp -a opd2511-repo/UniXNU-sm8850-common ws/UniXNU-sm8850-common
+    - name: Apply author OPD2511 full Phase-6 device adaptations
+      run: |
+        set -euo pipefail
+        PATCH="$GITHUB_WORKSPACE/opd2511-repo/patches/phase6/unixnu-iceland-full.patch"
+        echo "Applying $PATCH ($(wc -c < "$PATCH") bytes)"
+        git -C ws/UniXNU-iceland apply --check "$PATCH"
+        git -C ws/UniXNU-iceland apply "$PATCH"
+        git -C ws/UniXNU-iceland status --short | head -n 50
+        echo "Author OPD2511 device patch set applied"
+    - name: Patch UniXNURamDiskDxe to mount the BootShim embedded payload at Payload_RAM
+      run: |
+        python3 - <<'PY'
+        from pathlib import Path
+        import sys
+        sys.argv = ["patch_ramdisk", "ws/UniXNU/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c"]
+        from pathlib import Path
+        import sys
+        p=Path(sys.argv[1]); s=p.read_text()
+        old='''  Chosen = FdtPathOffset (Fdt, "/chosen");\n  if (Chosen < 0) {\n    DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: no /chosen\\n"));\n    return;\n  }\n\n  StartProp = FdtGetProp (Fdt, Chosen, "linux,initrd-start", &StartLength);\n  EndProp   = FdtGetProp (Fdt, Chosen, "linux,initrd-end", &EndLength);\n  if ((StartProp == NULL) || (EndProp == NULL) ||\n      ((StartLength != 4) && (StartLength != 8)) || ((EndLength != 4) && (EndLength != 8)))\n  {\n    DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: no initrd in /chosen\\n"));\n    return;\n  }\n\n  Start = ReadCells (StartProp, StartLength / 4);\n  End   = ReadCells (EndProp, EndLength / 4);\n'''
+        new='''  // The OPD2511 Android 16 ABL does not consume the boot image ramdisk.\n  // Our BootShim copies the embedded UNXNFAT1 package to Payload_RAM instead.\n  if (CompareMem ((CONST VOID *)(UINTN)0xAF0000000ULL, "UNXNFAT1", 8) == 0) {\n    Start = 0xAF0000000ULL;\n    End   = Start + 0x04000000ULL;\n    DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: embedded payload at 0x%lx (%lu MiB)\\n",\n            Start, (End - Start) >> 20));\n  } else {\n    Chosen = FdtPathOffset (Fdt, "/chosen");\n    if (Chosen < 0) {\n      DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: no /chosen\\n"));\n      return;\n    }\n\n    StartProp = FdtGetProp (Fdt, Chosen, "linux,initrd-start", &StartLength);\n    EndProp   = FdtGetProp (Fdt, Chosen, "linux,initrd-end", &EndLength);\n    if ((StartProp == NULL) || (EndProp == NULL) ||\n        ((StartLength != 4) && (StartLength != 8)) || ((EndLength != 4) && (EndLength != 8)))\n    {\n      DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: no initrd in /chosen\\n"));\n      return;\n    }\n\n    Start = ReadCells (StartProp, StartLength / 4);\n    End   = ReadCells (EndProp, EndLength / 4);\n  }\n'''
+        if s.count(old)!=1: raise SystemExit(f'expected exactly one block, found {s.count(old)}')
+        p.write_text(s.replace(old,new,1))
+        print('PATCHED',p)
+        PY
+    - name: Patch UEFI memory map for OPD2511 12GB
+      run: |
+        python3 - <<'PY'
+        from pathlib import Path
+        p = Path("uefi/Platforms/OnePlus/icelandPkg/Library/MemoryMapLib/MemoryMapLib.c")
+        s = p.read_text()
+        low = '  {"DXE_Heap",           0xB00F0000, 0x131A0000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},\n'
+        if low not in s:
+            raise SystemExit("expected low DXE_Heap entry not found")
+        s = s.replace(low, "", 1)
+        start = s.index("  // High DDR Regions (64-bit")
+        end = s.index("  // Other Memory Regions", start)
+        high = (
+            "  // High DDR Regions (64-bit) for OPD2511 12GB: clean RAM ends at 0xAFFDBEFFF.\n"
+            "  // UEFI uses a 256 MiB high DDR heap; 64 MiB at the top is reserved for the payload.\n"
+            '  {"DXE_Heap",           0x8C0000000ULL, 0x10000000ULL, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},\n'
+            '  {"High_RAM",           0x8D0000000ULL, 0x220000000ULL, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},\n'
+            '  {"Payload_RAM",        0xAF0000000ULL, 0x04000000ULL, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},\n\n'
+        )
+        s = s[:start] + high + s[end:]
+        p.write_text(s)
+        print("Patched UEFI memory map for 12GB OPD2511")
+        PY
+        grep -n 'High_RAM\|DXE_Heap\|Payload_RAM' uefi/Platforms/OnePlus/icelandPkg/Library/MemoryMapLib/MemoryMapLib.c
+    - name: Assemble UniXNU tree and build UEFI firmware
+      working-directory: ws/UniXNU
+      env:
+        UNIXNU_UEFI: ${{ github.workspace }}/uefi
+        UNIXNU_EDK2: ${{ github.workspace }}/uefi/Mu_Basecore
+        UNIXNU_XNU_ARCH: arm64e
+        UNIXNU_IOS_VERSION: '27.0'
+      run: |
+        set -o pipefail
+        ./unixnu defconfig -D ../UniXNU-iceland iceland_macos_defconfig
+        ./unixnu tree -D ../UniXNU-iceland
+        ./unixnu build firmware -D ../UniXNU-iceland --uefi "$UNIXNU_UEFI" --edk2 "$UNIXNU_EDK2" 2>&1 | tee /tmp/opd2511-uefi-build.log
+        FD="$UNIXNU_UEFI/Build/icelandPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd"
+        ls -lh "$FD"
+        shasum -a 256 "$FD"
+    - name: Stage UEFI firmware and logs
+      if: always()
+      run: |
+        mkdir -p uefi_out
+        FD="uefi/Build/icelandPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd"
+        if [ -f "$FD" ]; then cp "$FD" uefi_out/SILICIUM_UEFI.fd; fi
+        if [ -f /tmp/opd2511-uefi-build.log ]; then cp /tmp/opd2511-uefi-build.log uefi_out/opd2511-uefi-build.console.log; fi
+        OUT="ws/UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos"
+        if [ -d "$OUT/logs" ]; then cp -a "$OUT/logs" uefi_out/logs || true; fi
+        if [ -f "$OUT/edk2-conf/target.txt" ]; then cp "$OUT/edk2-conf/target.txt" uefi_out/target.txt || true; fi
+        cp uefi/Platforms/OnePlus/icelandPkg/Library/MemoryMapLib/MemoryMapLib.c uefi_out/MemoryMapLib.c || true
+        find uefi_out -maxdepth 2 -type f -printf '%10s %p\n' | sort -nr | head -n 60 || true
+    - name: Upload UEFI firmware and logs
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: opd2511-uefi-12gb-v2-patched
+        path: uefi_out/
+        if-no-files-found: warn
+        retention-days: 7
+  package:
+    runs-on: macos-26-intel
+    timeout-minutes: 240
+    steps:
+    - name: Checkout upstream OPD2511 patchset (m24b)
+      uses: actions/checkout@v4
+      with:
+        repository: ly666hhh/Mac27-for-OPPOpad5pro
+        ref: m24b/native-metal-46e522a
+        path: opd2511-repo
+    - name: Download v13 kernel artifact
+      uses: actions/download-artifact@v4
+      with:
+        name: opd2511-kernel-build-intel-v13-1
+        run-id: 52845706666
+        repository: ${{ github.repository }}
+        github-token: ${{ secrets.GITHUB_TOKEN }}
+        path: dl_kernel
+    - name: Download 12GB UEFI firmware artifact
+      uses: actions/download-artifact@v4
+      with:
+        name: opd2511-uefi-12gb-v2-patched
+        path: dl_uefi
+    - name: Download v9 macOS runtime artifact
+      uses: actions/download-artifact@v4
+      with:
+        name: opd2511-phase7-macos-runtime
+        run-id: 52820137835
+        repository: ${{ github.repository }}
+        github-token: ${{ secrets.GITHUB_TOKEN }}
+        path: dl_runtime
+    - name: Checkout UEFI sources for BootShim and mkbootimg
+      uses: actions/checkout@v4
+      with:
+        repository: zhangxucheng018/uefi-opd2511
+        ref: opd2511
+        path: uefi
+    - name: Checkout Mu_Basecore for EDK2 BaseTools
+      uses: actions/checkout@v4
+      with:
+        repository: microsoft/mu_basecore
+        ref: c96049e1353260dadb7477a5ab70dec868db6c65
+        path: mu_basecore
+        submodules: recursive
+    - name: Install macOS payload tools
+      run: |
+        set -eux
+        LLVM_PREFIX="$(brew --prefix llvm@20)"
+        echo "LLVM_PREFIX=$LLVM_PREFIX"
+        if [ ! -e /usr/local/opt/llvm ]; then ln -s "$LLVM_PREFIX" /usr/local/opt/llvm; fi
+        printf '%s\n' "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
+        export PATH="$LLVM_PREFIX/bin:$PATH"
+        brew install bison mtools dtc unifdef
+        which bison mformat dtc llvm-objcopy llvm-nm clang make
+    - name: Configure Rust LLD as ld.lld
+      run: |
+        set -eux
+        HOST="$(rustc -vV | awk '/^host:/ { print $2 }')"
+        RUST_LLD="$(rustc --print sysroot)/lib/rustlib/$HOST/bin/rust-lld"
+        echo "RUST_LLD=$RUST_LLD"
+        test -x "$RUST_LLD"
+        "$RUST_LLD" -flavor gnu --version
+        mkdir -p "$RUNNER_TEMP/lld-bin"
+        cat > "$RUNNER_TEMP/lld-bin/ld.lld" <<EOF
+        #!/bin/sh
+        exec "$RUST_LLD" -flavor gnu "\$@"
+        EOF
+        chmod +x "$RUNNER_TEMP/lld-bin/ld.lld"
+        printf '%s\n' "$RUNNER_TEMP/lld-bin" >> "$GITHUB_PATH"
+        export PATH="$RUNNER_TEMP/lld-bin:$PATH"
+        ld.lld --version
+        cat > /tmp/lld-probe.s <<'EOF'
+        .global _start
+        _start:
+          nop
+          ret
+        EOF
+        xcrun clang --target=aarch64-none-elf -c /tmp/lld-probe.s -o /tmp/lld-probe.o
+        ld.lld -Ttext=0x100000000 --defsym=probe=0x1234 -e _start /tmp/lld-probe.o -o /tmp/lld-probe.elf
+        LLVM_BIN="$(brew --prefix llvm@20)/bin"
+        "$LLVM_BIN/llvm-objcopy" -O binary /tmp/lld-probe.elf /tmp/lld-probe.bin
+        test "$(wc -c < /tmp/lld-probe.bin | tr -d ' ')" = "8"
+        echo "rust-lld AArch64 ELF link probe OK"
+    - name: Clone pinned UniXNU and UniXNU-iceland
+      run: |
+        set -eux
+        mkdir -p ws
+        UNIXNU_SHA="5bb44887521c316c5a902a720c4595838be56db2"
+        ICELAND_SHA="4600ec2a65bd16abdb7c97958afa62559ac1cc14"
+        git init ws/UniXNU
+        git -C ws/UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
+        git -C ws/UniXNU fetch --depth 1 origin "$UNIXNU_SHA"
+        git -C ws/UniXNU checkout --detach FETCH_HEAD
+        test "$(git -C ws/UniXNU rev-parse HEAD)" = "$UNIXNU_SHA"
+        git -C ws/UniXNU submodule update --init --recursive --depth 1 || git -C ws/UniXNU submodule update --init --recursive
+        test -f ws/UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp
+        test -f ws/UniXNU/drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.inf
+        test -d ws/UniXNU/package/UniXNUPkg
+        if [ ! -d ws/UniXNU/drivers/NativeMetal/cpp ]; then
+          rm -rf ws/UniXNU/drivers/NativeMetal
+          git clone --depth 5 https://github.com/UniXNU/NativeMetal.git ws/UniXNU/drivers/NativeMetal
+        fi
+        git init ws/UniXNU-iceland
+        git -C ws/UniXNU-iceland remote add origin https://github.com/zhangxucheng018/UniXNU-iceland.git
+        git -C ws/UniXNU-iceland fetch --depth 1 origin "$ICELAND_SHA"
+        git -C ws/UniXNU-iceland checkout --detach FETCH_HEAD
+        test "$(git -C ws/UniXNU-iceland rev-parse HEAD)" = "$ICELAND_SHA"
+        cp -a opd2511-repo/UniXNU-sm8850-common ws/UniXNU-sm8850-common
+    - name: Apply author OPD2511 full Phase-6 device adaptations
+      run: |
+        set -euo pipefail
+        PATCH="$GITHUB_WORKSPACE/opd2511-repo/patches/phase6/unixnu-iceland-full.patch"
+        echo "Applying $PATCH ($(wc -c < "$PATCH") bytes)"
+        git -C ws/UniXNU-iceland apply --check "$PATCH"
+        git -C ws/UniXNU-iceland apply "$PATCH"
+        git -C ws/UniXNU-iceland status --short | head -n 50
+        H4K=$(git -C ws/UniXNU-iceland hash-object patches/xnu-12377/iceland-4k-39bit-va.patch)
+        HWL=$(git -C ws/UniXNU-iceland hash-object patches/xnu-12377/iceland-arm64e-ptmf-workloop.patch)
+        HUF=$(git -C ws/UniXNU-iceland hash-object patches/xnu-12377/iceland-board-ufs-pac.patch)
+        echo "rebased 4k blob: $H4K"
+        echo "rebased workloop blob: $HWL"
+        echo "adapted ufs blob: $HUF"
+        case "$H4K" in ebc3877*) ;; *) echo "ERROR: 4k patch blob mismatch"; exit 1;; esac
+        test "$HWL" = "2a8d3be1dc1095bf24aac9251d23b1e1d22372dc"
+        case "$HUF" in 5dc3a89*) ;; *) echo "ERROR: ufs patch blob mismatch"; exit 1;; esac
+        echo "Author OPD2511 device patch set applied and verified"
+    - name: Apply OPD2511 96 GiB board.toml and devicetree AAPL,phandle patches
+      run: |
+        python3 - <<'PY'
+        from pathlib import Path
+        dt = Path("ws/UniXNU/scripts/unixnu/devicetree.py")
+        s = dt.read_text()
+        old = "        elif key in U32:\n            properties.append((key, struct.pack('<I', entry.scalar(key))))"
+        new = "        elif key in U32:\n            val = struct.pack('<I', entry.scalar(key))\n            properties.append((key, val))\n            if key == 'phandle':\n                properties.append(('AAPL,phandle', val))"
+        if "'AAPL,phandle'" not in s and old in s:
+            dt.write_text(s.replace(old, new, 1))
+        bt = Path("ws/UniXNU-iceland/board.toml")
+        bs = bt.read_text()
+        bs = bs.replace("data_gib = 128", "data_gib = 64")
+        bs = bs.replace("first_lba = 45801216", "first_lba = 36687872")
+        bs = bs.replace("last_lba = 124444415", "last_lba = 61853690")
+        bt.write_text(bs)
+        Path("ws/UniXNU-iceland/feeds.toml").write_text(
+            '[[source]]\nname = "sm8850"\nkind = "soc"\nlocal = "../UniXNU-sm8850-common"\n'
+        )
+        tp = Path("ws/UniXNU/scripts/unixnu/tree.py")
+        ts = tp.read_text()
+        anchor = "    components.sync_outputs(ctx, modules)\n    return tree"
+        extra_link = (
+            "    for _extra in ('Adreno740', 'NativeMetal'):\n"
+            "        _src = ctx.root / 'drivers' / _extra\n"
+            "        if _src.is_dir() and not (tree / 'drivers' / _extra).exists():\n"
+            "            _link(_src, tree / 'drivers' / _extra)\n"
+            "    components.sync_outputs(ctx, modules)\n"
+            "    return tree"
+        )
+        assert anchor in ts
+        tp.write_text(ts.replace(anchor, extra_link, 1))
+        PY
+    - name: Select defconfig and assemble tree
+      working-directory: ws/UniXNU
+      run: |
+        set -o pipefail
+        ./unixnu defconfig -D ../UniXNU-iceland iceland_macos_defconfig 2>&1 | tee /tmp/opd2511-defconfig.log
+        ./unixnu tree -D ../UniXNU-iceland 2>&1 | tee /tmp/opd2511-tree.log
+    - name: Install prebuilt kernel and runtime inputs
+      run: |
+        set -eux
+        OUT="ws/UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos"
+        mkdir -p "$OUT/kernel" "$OUT/runtime"
+        test -f dl_kernel/kernel/kernel.macho
+        cp dl_kernel/kernel/kernel.macho "$OUT/kernel/kernel.macho"
+        cp -a dl_runtime/. "$OUT/runtime/"
+        test -f "$OUT/runtime/data.dbr"
+        test -f "$OUT/runtime/owner-trust.bundle"
+        test -f "$OUT/runtime/desktop-addon.bin"
+        file "$OUT/kernel/kernel.macho"
+        shasum -a 256 "$OUT/kernel/kernel.macho" "$OUT/runtime/data.dbr" "$OUT/runtime/owner-trust.bundle" "$OUT/runtime/desktop-addon.bin"
+    - name: Build TianoCompress from the Mu_Basecore checkout
+      run: |
+        set -eux
+        BASE="$GITHUB_WORKSPACE/mu_basecore/BaseTools/Source/C"
+        test -f "$GITHUB_WORKSPACE/mu_basecore/MdePkg/MdePkg.dec"
+        make -C "$BASE" -j"$(sysctl -n hw.ncpu)"
+        ls -l "$BASE/bin/TianoCompress"
+        printf '%s\n' "$BASE/bin" >> "$GITHUB_PATH"
+    - name: Disable optional panic screen to fit the verified kernel text cave
+      run: |
+        python3 - <<'PY'
+        from pathlib import Path
+        p = Path("ws/UniXNU-iceland/board.toml")
+        s = p.read_text()
+        if "panic_screen = true" not in s:
+            raise SystemExit("panic_screen = true was not found in board.toml")
+        s = s.replace("panic_screen = true", "panic_screen = false", 1)
+        if "entry_probe_reset_delay" in s:
+            raise SystemExit("entry_probe_reset_delay unexpectedly set; panic screen replacement needs review")
+        p.write_text(s)
+        print("panic_screen disabled for payload assembly; kernel boot progress remains enabled")
+        PY
+        grep -n 'panic_screen\|entry_probe_reset' ws/UniXNU-iceland/board.toml || true
+    - name: Build final macOS payload
+      working-directory: ws/UniXNU
+      env:
+        UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.OPD2511_UNIQUE_CHIP_ID }}
+      run: |
+        set -o pipefail
+        OUT="out/iceland/macos-27.3-26C5035r/iceland_macos"
+        ./unixnu build payload -D ../UniXNU-iceland \
+          --data-ramdisk "$PWD/$OUT/runtime/data.dbr" \
+          --owner-trust-cache "$PWD/$OUT/runtime/owner-trust.bundle" \
+          --gpu-addon "$PWD/$OUT/runtime/desktop-addon.bin" \
+          --kernel "$PWD/$OUT/kernel/kernel.macho" \
+          --uefi "$GITHUB_WORKSPACE/uefi" 2>&1 | tee /tmp/opd2511-payload.log
+        ls -lh "$OUT/payload/"
+    - name: Encode UNXNFAT1 payload and patch BootShim for Payload_RAM
+      working-directory: ws/UniXNU
+      run: |
+        set -euo pipefail
+        export PATH="$GITHUB_WORKSPACE/mu_basecore/BaseTools/Source/C/bin:$PATH"
+        export PYTHONPATH="$PWD/scripts"
+        python3 - <<'PY'
+        from pathlib import Path
+        import hashlib
+        import json
+        from unixnu import ramdisk
+
+        OUT = Path("out/iceland/macos-27.3-26C5035r/iceland_macos")
+        payload_dir = OUT / "payload"
+        source = payload_dir / "payload.img"
+        packed = payload_dir / "payload.packed"
+        embedded = payload_dir / "payload.embedded"
+
+        ramdisk.encode(source, packed, Path("../../uefi"), Path.cwd())
+        raw = packed.read_bytes()
+        pad = (-len(raw)) % 16
+        blob = raw + b"\x00" * pad
+        assert len(blob) % 16 == 0
+        assert len(blob) <= 0x04000000
+        embedded.write_bytes(blob)
+        size = len(blob)
+        size_hex = f"{size:#x}"
+
+        bootshim = Path("../../uefi/BootShim/BootShim.S")
+        s = bootshim.read_text()
+        old = "_StackSize:\n  .quad FD_SIZE + (_Payload - _Head) /* Complete shim and payload */\n"
+        new = (
+            "_StackSize:\n"
+            f"  .quad FD_SIZE + {size_hex} + (_Payload - _Head) /* Complete shim, firmware and embedded payload */\n"
+        )
+        assert s.count(old) == 1, "BootShim stack anchor mismatch"
+        s = s.replace(old, new, 1)
+        old = "_Entry:\n  /* Record physical address right after FD (_Payload + FD_SIZE) at FD_BASE + FD_SIZE (0xC6C00000) for optional embedded FAT payload */\n"
+        new = (
+            "_Entry:\n"
+            "  /* Copy the embedded UNXNFAT1 payload after the FD to Payload_RAM. */\n"
+            "  ldr   x6, =FD_SIZE\n"
+            "  add   x4, x1, x6\n"
+            "  ldr   x5, =0xAF0000000\n"
+            f"  ldr   x6, ={size_hex}\n"
+            "_CopyPayload:\n"
+            "  ldp   x2, x3, [x4], #16\n"
+            "  stp   x2, x3, [x5], #16\n"
+            "  subs  x6, x6, #16\n"
+            "  b.ne  _CopyPayload\n"
+            "  ldr   x5, =FD_BASE\n\n"
+            "  /* Record physical address right after FD (_Payload + FD_SIZE) at FD_BASE + FD_SIZE (0xC6C00000) for optional embedded FAT payload */\n"
+        )
+        assert s.count(old) == 1, "BootShim entry anchor mismatch"
+        s = s.replace(old, new, 1)
+        old = "  cmp   x8, x7\n  b.lo  _CleanLoop\n  dsb   sy\n"
+        new = (
+            "  cmp   x8, x7\n"
+            "  b.lo  _CleanLoop\n\n"
+            "  /* Clean the copied payload cache lines as well. */\n"
+            "  ldr   x11, =0xAF0000000\n"
+            "  bic   x8, x11, x10\n"
+            f"  ldr   x7, ={size_hex}\n"
+            "  add   x7, x11, x7\n"
+            "_CleanPayload:\n"
+            "  dc    cvac, x8\n"
+            "  add   x8, x8, x9\n"
+            "  cmp   x8, x7\n"
+            "  b.lo  _CleanPayload\n"
+            "  dsb   sy\n"
+        )
+        assert s.count(old) == 1, "BootShim clean anchor mismatch"
+        s = s.replace(old, new, 1)
+        bootshim.write_text(s)
+
+        bootimg = Path("scripts/unixnu/bootimg.py")
+        s = bootimg.read_text()
+        if "import os\n" not in s:
+            s = s.replace("import gzip\n", "import gzip\nimport os\n", 1)
+            assert "import os\n" in s, "bootimg import anchor mismatch"
+        anchor = "        combined = shim + firmware\n"
+        inject = (
+            anchor
+            + "        embedded = os.environ.get('UNIXNU_EMBED_PAYLOAD')\n"
+            + "        if embedded:\n"
+            + "            embedded_path = Path(embedded)\n"
+            + "            if not embedded_path.is_file():\n"
+            + "                raise Error(f'embedded payload not found: {embedded_path}')\n"
+            + "            combined += embedded_path.read_bytes()\n"
+            + "            ramdisk = None\n"
+            + "            log(f'bootimg: embedding {embedded_path.stat().st_size} bytes after the firmware volume')\n"
+        )
+        assert s.count(anchor) == 1, "bootimg combined anchor mismatch"
+        s = s.replace(anchor, inject, 1)
+        bootimg.write_text(s)
+
+        report = {
+            "packed_bytes": len(raw),
+            "embed_padding": pad,
+            "embedded_bytes": size,
+            "embedded_sha256": hashlib.sha256(blob).hexdigest(),
+            "packed_sha256": hashlib.sha256(raw).hexdigest(),
+            "payload_ram_address": "0xAF0000000",
+            "payload_ram_size": "0x04000000",
+            "payload_ram_end_address": hex(0xAF0000000 + size),
+        }
+        (payload_dir / "embedded-payload.json").write_text(json.dumps(report, indent=2) + "\n")
+        print(json.dumps(report, indent=2))
+        PY
+        grep -n 'PAYLOAD\|CopyPayload\|CleanPayload\|_StackSize' ../../uefi/BootShim/BootShim.S | head -n 30
+    - name: Build final Android boot image
+      working-directory: ws/UniXNU
+      env:
+        UNIXNU_EMBED_PAYLOAD: ${{ github.workspace }}/ws/UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos/payload/payload.embedded
+      run: |
+        set -o pipefail
+        OUT="out/iceland/macos-27.3-26C5035r/iceland_macos"
+        ./unixnu bootimg -D ../UniXNU-iceland \
+          --uefi "$GITHUB_WORKSPACE/uefi" \
+          --fd "$GITHUB_WORKSPACE/dl_uefi/SILICIUM_UEFI.fd" \
+          --dtb "$PWD/$OUT/device-tree/hardware.dtb" \
+          --ramdisk "$PWD/$OUT/payload/payload.img" \
+          -o "$PWD/$OUT/boot/boot.img" 2>&1 | tee /tmp/opd2511-bootimg.log
+        file "$OUT/boot/boot.img"
+        shasum -a 256 "$OUT/boot/boot.img" "$OUT/payload/payload.img"
+        cat "$OUT/boot/boot.json"
+        python3 - <<'PY'
+        import json, struct, zlib
+        from pathlib import Path
+        out = Path("out/iceland/macos-27.3-26C5035r/iceland_macos")
+        report = json.loads((out / "payload/embedded-payload.json").read_text())
+        boot_report = json.loads((out / "boot/boot.json").read_text())
+        data = (out / "boot/boot.img").read_bytes()
+        assert len(data) + 8192 <= 100663296, len(data)
+        version = struct.unpack_from("<I", data, 40)[0]
+        assert version == 4, version
+        kernel_size, ramdisk_size = struct.unpack_from("<II", data, 8)
+        header_size = struct.unpack_from("<I", data, 20)[0]
+        page = 4096
+        start = page * ((header_size + page - 1) // page)
+        kernel = data[start:start + kernel_size]
+        z = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        combined = z.decompress(kernel)
+        tree = z.unused_data
+        assert z.eof and tree[:4] == b"\xd0\x0d\xfe\xed", "kernel gzip/fdt framing invalid"
+        embedded = (out / "payload/payload.embedded").read_bytes()
+        assert ramdisk_size == 0, f"ramdisk_size={ramdisk_size}"
+        assert len(embedded) == report["embedded_bytes"] <= 0x04000000
+        assert combined[-len(embedded):] == embedded, "embedded payload not at end of decompressed kernel"
+        expected = boot_report["shim_bytes"] + 3145728 + len(embedded)
+        assert len(combined) == expected, (len(combined), expected)
+        print(f"EMBEDDED_BOOT_OK image={len(data)} kernel_stream={len(combined)} payload={len(embedded)}")
+        PY
+    - name: Stage boot image and reports
+      if: always()
+      run: |
+        mkdir -p final_out
+        OUT="ws/UniXNU/out/iceland/macos-27.3-26C5035r/iceland_macos"
+        for f in boot/boot.img boot/boot.json payload/payload.json payload/payload.img payload/embedded-payload.json; do
+          if [ -f "$OUT/$f" ]; then cp "$OUT/$f" final_out/$(basename "$f"); fi
+        done
+        if [ -d "$OUT/logs" ]; then cp -a "$OUT/logs" final_out/logs || true; fi
+        for f in /tmp/opd2511-defconfig.log /tmp/opd2511-tree.log /tmp/opd2511-payload.log /tmp/opd2511-bootimg.log; do
+          if [ -f "$f" ]; then cp "$f" final_out/$(basename "$f"); fi
+        done
+        if [ -f dl_uefi/SILICIUM_UEFI.fd ]; then cp dl_uefi/SILICIUM_UEFI.fd final_out/SILICIUM_UEFI.fd; fi
+        ls -lh final_out
+        find final_out -maxdepth 1 -type f ! -name SHA256SUMS.txt -exec shasum -a 256 {} \; > final_out/SHA256SUMS.txt || true
+        cat final_out/SHA256SUMS.txt || true
+    - name: Upload final boot image and payload
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: opd2511-bootimg-v8
+        path: final_out/
+        if-no-files-found: warn
+        retention-days: 5
+    needs: firmware
