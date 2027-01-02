@@ -301,10 +301,10 @@ jobs:
           ATH=checkouts/UniXNU-sheng/drivers/Ath12kWifi
           test -f "$DEV/package/wifi/IcelandWifiRuntime.cpp"
           test -f "$ATH/src/nw_cfg80211_control.c"
-          git -C "$DEV" apply --check -p2 inputs/wcn7860/0016-device.patch
-          git -C "$DEV" apply -p2 inputs/wcn7860/0016-device.patch
-          git -C "$ATH" apply --check -p4 inputs/wcn7860/0016-sheng.patch
-          git -C "$ATH" apply -p4 inputs/wcn7860/0016-sheng.patch
+          git -C "$DEV" apply --check -p2 "$GITHUB_WORKSPACE/inputs/wcn7860/0016-device.patch"
+          git -C "$DEV" apply -p2 "$GITHUB_WORKSPACE/inputs/wcn7860/0016-device.patch"
+          git -C "$ATH" apply --check -p4 "$GITHUB_WORKSPACE/inputs/wcn7860/0016-sheng.patch"
+          git -C "$ATH" apply -p4 "$GITHUB_WORKSPACE/inputs/wcn7860/0016-sheng.patch"
           grep -q 'using kernel scan path' "$DEV/package/wifi/IcelandWifiRuntime.cpp"
           grep -q 'struct nw_kernel_scan_job' "$ATH/src/nw_cfg80211_control.c"
           grep -q 'nw_cfg80211_kernel_scan' "$ATH/src/nw_cfg80211_control.h"
