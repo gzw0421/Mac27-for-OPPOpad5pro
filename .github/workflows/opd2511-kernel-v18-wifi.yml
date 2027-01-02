@@ -711,10 +711,10 @@ jobs:
               for name in PATCH_NAMES:
                   apply_one(tree, patch_dir, name)
               markers = {
-                  "wifi7/pci.c": ["#define WCN7860_DEVICE_ID", "PCI_VDEVICE(QCOM, WCN7860_DEVICE_ID)"],
+                  "wifi7/pci.c": ["#define WCN7860_DEVICE_ID", "PCI_VDEVICE(QCOM, WCN7860_DEVICE_ID)", "Unknown hardware version found for WCN7860"],
                   "core.h": ["ATH12K_HW_WCN7860_HW20"],
                   "wifi7/hal.c": ["[ATH12K_HW_WCN7860_HW20] = {"],
-                  "wifi7/hw.c": [".name = \"wcn7860 hw2.0\"", "WCN7860/hw2.0", "Unknown hardware version found for WCN7860"],
+                  "wifi7/hw.c": [".name = \"wcn7860 hw2.0\"", "WCN7860/hw2.0"],
                   "qmi.h": ["QMI_WLANFW_QDSS_DOWNLOAD_REQ_V01"],
                   "qmi.c": ["ath12k_qmi_wlanfw_qdss_dnld_send", "ATH12K_QDSS_FILE"],
               }
