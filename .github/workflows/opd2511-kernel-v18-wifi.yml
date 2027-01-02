@@ -640,6 +640,18 @@ jobs:
           else:
               print("WARNING: brew --prefix llvm pattern not found; using existing build script")
           PY
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("checkouts/UniXNU-sheng/scripts/build-ath12k-wifi.py")
+          s = p.read_text()
+          anchor = "flags += ['-I', str(module / 'out')]\n"
+          if "-fptrauth-function-pointer-type-discrimination" not in s:
+              assert anchor in s, "Ath12kWifi flags anchor not found"
+              addition = anchor + "if TRIPLE.startswith('arm64e-'):\n    flags.insert(2, '-fptrauth-function-pointer-type-discrimination')\n"
+              p.write_text(s.replace(anchor, addition, 1))
+          print("patched Ath12kWifi build to enable PAC function-pointer type discrimination")
+          PY
+          grep -n "fptrauth-function-pointer-type-discrimination" "$SHENG/scripts/build-ath12k-wifi.py"
           cat > "$SHENG/scripts/apply-wcn7860-generated.py" <<'PYTHON'
           #!/usr/bin/env python3
           """Apply the WCN7860 driver fixes to Ath12kWifi's prepared generated tree.
@@ -734,6 +746,14 @@ jobs:
           test -f "$ICELAND_ATH12K_OBJS_DIR/build-report.json"
           file "$ICELAND_ATH12K_OBJS_DIR"/*.o | awk 'NR <= 4'
           echo "=== Ath12kWifi build complete ==="
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          report = json.loads((Path(os.environ["ICELAND_ATH12K_OBJS_DIR"]) / "build-report.json").read_text())
+          flags = report["flags"]
+          assert "-fptrauth-function-pointer-type-discrimination" in flags, flags
+          print("Ath12kWifi build-report flags include -fptrauth-function-pointer-type-discrimination")
+          PY
           {
             echo "=== WCN7860 source markers (Ath12kWifi) ==="
             grep -nE 'struct nw_kernel_scan_job|nw_cfg80211_kernel_scan' "$SHENG/drivers/Ath12kWifi/src/nw_cfg80211_control.c"
