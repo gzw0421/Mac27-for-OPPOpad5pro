@@ -1,0 +1,181 @@
+name: OPD2511 Build Bluetooth Userland (macOS 27.3 26C5035r)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 360
+
+    steps:
+      - name: Install IPSW tooling
+        run: |
+          set -eux
+          brew install blacktop/tap/ipsw
+          which ipsw aea
+          ipsw version
+
+      - name: Clone pinned UniXNU, device profile, and QcaBluetooth
+        run: |
+          set -euo pipefail
+          mkdir -p ws
+          UNIXNU_SHA="5bb44887521c316c5a902a720c4595838be56db2"
+          ICELAND_SHA="4600ec2a65bd16abdb7c97958afa62559ac1cc14"
+          QBT_SHA="745fa8722f8c65e7f63bdd84e4158e7d58d7bfcd"
+          git init ws/UniXNU
+          git -C ws/UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
+          git -C ws/UniXNU fetch --depth 1 origin "$UNIXNU_SHA"
+          git -C ws/UniXNU checkout --detach FETCH_HEAD
+          test "$(git -C ws/UniXNU rev-parse HEAD)" = "$UNIXNU_SHA"
+          test -f ws/UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp
+          git init ws/UniXNU-iceland
+          git -C ws/UniXNU-iceland remote add origin https://github.com/zhangxucheng018/UniXNU-iceland.git
+          git -C ws/UniXNU-iceland fetch --depth 1 origin "$ICELAND_SHA"
+          git -C ws/UniXNU-iceland checkout --detach FETCH_HEAD
+          test "$(git -C ws/UniXNU-iceland rev-parse HEAD)" = "$ICELAND_SHA"
+          git init ws/QcaBluetooth
+          git -C ws/QcaBluetooth remote add origin https://github.com/UniXNU/QcaBluetooth.git
+          git -C ws/QcaBluetooth fetch --depth 1 origin "$QBT_SHA"
+          git -C ws/QcaBluetooth checkout --detach FETCH_HEAD
+          test "$(git -C ws/QcaBluetooth rev-parse HEAD)" = "$QBT_SHA"
+          test -f ws/QcaBluetooth/tools/build-userland.py
+          test -f ws/QcaBluetooth/tools/native_macos27.py
+          echo "Pinned sources checked out: UniXNU=$UNIXNU_SHA iceland=$ICELAND_SHA QcaBluetooth=$QBT_SHA"
+
+      - name: Download current audio runtime for its trust bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: opd2511-audio-hal-runtime-53242409624
+          run-id: 53242409624
+          repository: gzw0421/Mac27-for-OPPOpad5pro
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: dl_audio
+
+      - name: Fetch and decrypt macOS 27.3 OS image, extract stock bluetoothd
+        env:
+          UNIXNU_IPSW_JOBS: "16"
+        run: |
+          set -euo pipefail
+          cd ws/UniXNU
+          ./unixnu ipsw -D ../UniXNU-iceland fetch OS
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          from unixnu import cli, config, ipsw
+          ctx = config.Context(cli.parser().parse_args(["status", "-D", "../UniXNU-iceland"]))
+          path = ipsw.Ipsw(ctx).disk_image("OS")
+          Path("/tmp/opd2511-os-dmg-path.txt").write_text(str(path) + "\n", encoding="utf-8")
+          print("OS image:", path)
+          PY
+          cd "$GITHUB_WORKSPACE"
+          mkdir -p inputs
+          sudo -E python3 - <<'PY'
+          import hashlib
+          import importlib.util
+          import os
+          import shutil
+          import sys
+          from pathlib import Path
+          os_image = Path(Path("/tmp/opd2511-os-dmg-path.txt").read_text().strip())
+          scripts = Path("ws/UniXNU/scripts").resolve()
+          sys.path.insert(0, str(scripts))
+          spec = importlib.util.spec_from_file_location("opd_seed_helper", scripts / "make-macos-data-seed.py")
+          module = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(module)
+          destination = Path("inputs/bluetoothd")
+          with module.os_mount(os_image) as mount:
+              source = Path(mount) / "usr/sbin/bluetoothd"
+              if not source.is_file():
+                  raise SystemExit(f"stock bluetoothd missing under mounted OS image {mount}")
+              shutil.copyfile(source, destination)
+              print("Mounted OS image:", mount)
+              print("Copied stock bluetoothd:", source.stat().st_size, "bytes")
+          digest = hashlib.sha256(destination.read_bytes()).hexdigest()
+          print("stock bluetoothd SHA-256:", digest)
+          print("stock bluetoothd bytes:", destination.stat().st_size)
+          expected = "82e244d5dcafbc150e820416ac7037debc9def106eae043ee51ed4e2c84e7721"
+          if digest != expected:
+              raise SystemExit(f"unexpected bluetoothd digest {digest}; expected {expected}")
+          PY
+          file inputs/bluetoothd
+          ls -lh inputs/bluetoothd
+
+      - name: Build and sign Bluetooth runtime userland
+        run: |
+          set -eux
+          python3 ws/QcaBluetooth/tools/build-userland.py bt-runtime --bluetoothd inputs/bluetoothd --os macos27
+          test -x bt-runtime/bin/BlueTool
+          test -f bt-runtime/lib/QcaBTType0.dylib
+          test -x bt-runtime/bin/bluetoothd
+          file bt-runtime/bin/BlueTool bt-runtime/lib/QcaBTType0.dylib bt-runtime/bin/bluetoothd
+          codesign --verify --strict --verbose=2 bt-runtime/bin/BlueTool
+          codesign --verify --strict --verbose=2 bt-runtime/lib/QcaBTType0.dylib
+          codesign --verify --strict --verbose=2 bt-runtime/bin/bluetoothd
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          report = json.loads(Path("bt-runtime/report.json").read_text())
+          assert report["built"] is True
+          assert report["target"] == "arm64e-apple-macos27.0"
+          for name, item in report["files"].items():
+              assert len(item["cdhash"]) == 40, (name, item)
+              print(name, "sha256=" + item["sha256"], "cdhash=" + item["cdhash"], "bytes=" + str(item["bytes"]))
+          marker = dict(native_input_sha256=report["native_input_sha256"],
+                        files={name: item["sha256"] for name, item in report["files"].items()})
+          (Path("bt-runtime/bin") / "QcaBluetooth.runtime").write_text(json.dumps(marker, sort_keys=True) + "\n", encoding="utf-8")
+          PY
+
+      - name: Download current audio runtime and derive combined owner trust
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import shutil
+          import subprocess
+          from pathlib import Path
+          report = json.loads(Path("bt-runtime/report.json").read_text())
+          hashes = [report["files"][name]["cdhash"] for name in
+                    ("bin/BlueTool", "bin/bluetoothd", "lib/QcaBTType0.dylib")]
+          shutil.copyfile("dl_audio/audio_out/owner-trust.bundle", "bt-runtime/owner-trust.bundle")
+          subprocess.run(["python3", "ws/UniXNU/scripts/trust-append-module.py",
+                          "bt-runtime/owner-trust.bundle", "bt-runtime/owner-trust.bundle.merged", *hashes], check=True)
+          Path("bt-runtime/owner-trust.bundle.merged").replace("bt-runtime/owner-trust.bundle")
+          # The owner trust layout is count, offsets, then version-2 modules whose hashes follow a 24-byte header.
+          data = Path("bt-runtime/owner-trust.bundle").read_bytes()
+          for value in hashes:
+              assert bytes.fromhex(value) in data, f"missing CDHash in owner trust: {value}"
+          print("owner trust includes Bluetooth CDHashes:", " ".join(hashes))
+          print("owner trust bytes:", len(data))
+          PY
+          shasum -a 256 bt-runtime/owner-trust.bundle
+          # Keep a concise, machine-readable record for the payload workflow and delivery report.
+          python3 - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          report = json.loads(Path("bt-runtime/report.json").read_text())
+          trust = Path("bt-runtime/owner-trust.bundle")
+          audit = {
+              "native_input_sha256": report["native_input_sha256"],
+              "files": report["files"],
+              "owner_trust_sha256": hashlib.sha256(trust.read_bytes()).hexdigest(),
+              "owner_trust_bytes": trust.stat().st_size,
+              "audio_trust_input_sha256": "4c3618d4f2a899984dde9f1da54e04dda5da508209d5b48fb4752d2fd9426151",
+          }
+          Path("bt-runtime/audit.json").write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Upload Bluetooth userland and merged owner trust
+        uses: actions/upload-artifact@v4
+        with:
+          name: opd2511-bt-userland-macos27.3
+          path: |
+            bt-runtime/
+          if-no-files-found: error
+          retention-days: 30
