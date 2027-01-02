@@ -22,7 +22,7 @@ on:
 
 jobs:
   build-phase7-runtime:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 60
 
     steps:
