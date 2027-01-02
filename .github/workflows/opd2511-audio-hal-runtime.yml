@@ -1,0 +1,145 @@
+name: OPD2511 ShengAudio HAL and runtime injection
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  audio-hal:
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout pinned UniXNU host scripts
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 5bb44887521c316c5a902a720c4595838be56db2
+          path: unixnu
+          fetch-depth: 1
+
+      - name: Checkout pinned UniXNU-sheng audio HAL source
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: 6631a6b9ad063570ea3c3b8713d7563d2e016755
+          path: sheng
+          fetch-depth: 1
+
+      - name: Download verified desktop runtime artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: opd2511-phase7-macos-runtime
+          run-id: 52820137835
+          repository: gzw0421/Mac27-for-OPPOpad5pro
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: runtime-in
+
+      - name: Verify pinned sources and runtime inputs
+        run: |
+          set -euo pipefail
+          test "$(git -C sheng rev-parse HEAD)" = "6631a6b9ad063570ea3c3b8713d7563d2e016755"
+          test "$(git -C unixnu rev-parse HEAD)" = "5bb44887521c316c5a902a720c4595838be56db2"
+          test -f sheng/hal/ShengAudioPlugIn.c
+          test -f sheng/hal/Info.plist
+          test -f sheng/package/ShengAudioAbi.h
+          test -f sheng/package/ShengAudioService.cpp
+          test -f unixnu/scripts/addon-add-dir.py
+          test -f unixnu/scripts/trust-append-module.py
+          shasum -a 256 sheng/hal/ShengAudioPlugIn.c sheng/package/ShengAudioAbi.h sheng/package/ShengAudioService.cpp
+          shasum -a 256 runtime-in/desktop-addon.bin runtime-in/owner-trust.bundle runtime-in/data.dbr
+
+      - name: Compile and ad-hoc sign ShengAudio.driver
+        run: |
+          set -eux
+          SDK="$(xcrun --show-sdk-path)"
+          clang --version
+          BUNDLE="audio_stage/ShengAudio.driver"
+          rm -rf audio_stage
+          mkdir -p "$BUNDLE/Contents/MacOS"
+          clang -arch arm64e -isysroot "$SDK" -mmacosx-version-min=26.0 \
+            -O2 -g0 -Wall -Wextra -fvisibility=hidden -bundle \
+            -I sheng/package -I sheng/hal \
+            -Wl,-exported_symbol,_ShengAudio_Create \
+            sheng/hal/ShengAudioPlugIn.c \
+            -framework CoreFoundation -framework CoreAudio -framework IOKit \
+            -o "$BUNDLE/Contents/MacOS/ShengAudio"
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+          info = plistlib.loads(Path("sheng/hal/Info.plist").read_bytes())
+          info["CFBundleSupportedPlatforms"] = ["MacOSX"]
+          info.pop("MinimumOSVersion", None)
+          info["LSMinimumSystemVersion"] = "26.0"
+          info["CFBundleIdentifier"] = "org.unixnu.sheng.audio"
+          Path("audio_stage/ShengAudio.driver/Contents/Info.plist").write_bytes(plistlib.dumps(info))
+          print("HAL Info.plist platform converted to MacOSX")
+          PY
+          codesign --force --sign - --timestamp=none --identifier org.unixnu.sheng.audio "$BUNDLE"
+          codesign --verify --deep --strict --verbose=2 "$BUNDLE"
+          codesign -dvvv "$BUNDLE/Contents/MacOS/ShengAudio" 2>&1 | tee /tmp/shengaudio-codesign.txt
+          CDHASH="$(sed -n 's/^CDHash=//p' /tmp/shengaudio-codesign.txt | head -n 1)"
+          test "${#CDHASH}" -eq 40
+          printf '%s\n' "$CDHASH" > audio_stage/cdhash.txt
+          nm -gU "$BUNDLE/Contents/MacOS/ShengAudio" | grep -E 'ShengAudio_Create$' || true
+          file "$BUNDLE/Contents/MacOS/ShengAudio"
+          otool -hv "$BUNDLE/Contents/MacOS/ShengAudio" | head -n 5
+
+      - name: Inject HAL into desktop addon and owner trust cache
+        run: |
+          set -eux
+          mkdir -p audio_out
+          CDHASH="$(cat audio_stage/cdhash.txt)"
+          python3 unixnu/scripts/addon-add-dir.py \
+            runtime-in/desktop-addon.bin audio_out/desktop-addon.bin \
+            "Library/Audio/Plug-Ins/HAL/ShengAudio.driver" audio_stage/ShengAudio.driver
+          python3 unixnu/scripts/trust-append-module.py \
+            runtime-in/owner-trust.bundle audio_out/owner-trust.bundle "$CDHASH"
+          cp audio_stage/cdhash.txt audio_out/cdhash.txt
+          cp -a audio_stage/ShengAudio.driver audio_out/ShengAudio.driver
+          python3 - "$CDHASH" <<'PY'
+          import importlib.util
+          import sys
+          from pathlib import Path
+          cdhash = sys.argv[1].lower()
+          spec = importlib.util.spec_from_file_location("addon_add_dir", "unixnu/scripts/addon-add-dir.py")
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          entries = mod.read("audio_out/desktop-addon.bin")
+          hit = [e for e in entries if e[0].startswith("Library/Audio/Plug-Ins/HAL/ShengAudio.driver/")]
+          assert len(hit) >= 3, [e[0] for e in hit]
+          exe = [e for e in hit if e[0].endswith("/Contents/MacOS/ShengAudio")]
+          assert len(exe) == 1, exe
+          assert exe[0][1] & 0o111, oct(exe[0][1])
+          assert exe[0][2][:4] == b"\xcf\xfa\xed\xfe", exe[0][2][:4].hex()
+          trust = Path("audio_out/owner-trust.bundle").read_bytes()
+          assert bytes.fromhex(cdhash) in trust, cdhash
+          print("injected HAL entries:", [e[0] for e in hit])
+          print("embedded CDHash present in trust bundle:", cdhash)
+          PY
+          shasum -a 256 audio_out/desktop-addon.bin audio_out/owner-trust.bundle audio_out/ShengAudio.driver/Contents/MacOS/ShengAudio
+
+      - name: Stage build evidence and hashes
+        run: |
+          set -eux
+          mkdir -p evidence
+          cp /tmp/shengaudio-codesign.txt evidence/codesign.txt
+          cp audio_out/cdhash.txt evidence/cdhash.txt
+          cp audio_stage/ShengAudio.driver/Contents/Info.plist evidence/Info.plist
+          file audio_out/ShengAudio.driver/Contents/MacOS/ShengAudio > evidence/file.txt
+          otool -hv audio_out/ShengAudio.driver/Contents/MacOS/ShengAudio > evidence/otool-h.txt
+          nm -gU audio_out/ShengAudio.driver/Contents/MacOS/ShengAudio > evidence/nm.txt
+          shasum -a 256 audio_out/desktop-addon.bin audio_out/owner-trust.bundle audio_out/ShengAudio.driver/Contents/MacOS/ShengAudio > evidence/SHA256SUMS.txt
+          cat evidence/SHA256SUMS.txt
+
+      - name: Upload audio runtime and HAL bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: opd2511-audio-hal-runtime-${{ github.run_id }}
+          path: |
+            audio_out/
+            evidence/
+          retention-days: 7
