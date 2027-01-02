@@ -118,12 +118,22 @@ jobs:
           digest = hashlib.sha256(destination.read_bytes()).hexdigest()
           print("stock bluetoothd SHA-256:", digest)
           print("stock bluetoothd bytes:", destination.stat().st_size)
-          expected = "82e244d5dcafbc150e820416ac7037debc9def106eae043ee51ed4e2c84e7721"
-          if digest != expected:
-              raise SystemExit(f"unexpected bluetoothd digest {digest}; expected {expected}")
           PY
           file inputs/bluetoothd
           ls -lh inputs/bluetoothd
+          xcrun lipo -thin arm64e -output inputs/bluetoothd.arm64e inputs/bluetoothd
+          test "$(shasum -a 256 inputs/bluetoothd.arm64e | awk '{print $1}')" = "82e244d5dcafbc150e820416ac7037debc9def106eae043ee51ed4e2c84e7721"
+          ls -lh inputs/bluetoothd.arm64e
+
+      - name: Save extracted stock bluetoothd for retries
+        uses: actions/upload-artifact@v4
+        with:
+          name: opd2511-stock-macos27-bluetoothd
+          path: |
+            inputs/bluetoothd
+            inputs/bluetoothd.arm64e
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Build and sign Bluetooth runtime userland
         run: |
