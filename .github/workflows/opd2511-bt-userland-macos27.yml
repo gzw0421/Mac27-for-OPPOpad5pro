@@ -86,27 +86,35 @@ jobs:
           PY
           cd "$GITHUB_WORKSPACE"
           mkdir -p inputs
-          sudo -E python3 - <<'PY'
+          python3 - <<'PY'
           import hashlib
-          import importlib.util
-          import os
+          import plistlib
           import shutil
-          import sys
+          import subprocess
+          import tempfile
           from pathlib import Path
           os_image = Path(Path("/tmp/opd2511-os-dmg-path.txt").read_text().strip())
-          scripts = Path("ws/UniXNU/scripts").resolve()
-          sys.path.insert(0, str(scripts))
-          spec = importlib.util.spec_from_file_location("opd_seed_helper", scripts / "make-macos-data-seed.py")
-          module = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(module)
           destination = Path("inputs/bluetoothd")
-          with module.os_mount(os_image) as mount:
-              source = Path(mount) / "usr/sbin/bluetoothd"
-              if not source.is_file():
-                  raise SystemExit(f"stock bluetoothd missing under mounted OS image {mount}")
-              shutil.copyfile(source, destination)
-              print("Mounted OS image:", mount)
-              print("Copied stock bluetoothd:", source.stat().st_size, "bytes")
+          with tempfile.TemporaryDirectory(prefix="opd2511-os-") as td:
+              mount = Path(td) / "os"
+              mount.mkdir()
+              attached = plistlib.loads(subprocess.check_output([
+                  "hdiutil", "attach", "-readonly", "-nobrowse", "-noverify",
+                  "-mountpoint", str(mount), "-plist", str(os_image),
+              ]))
+              dev = attached["system-entities"][0]["dev-entry"]
+              try:
+                  source = mount / "usr/sbin/bluetoothd"
+                  if not source.is_file():
+                      print("Mounted entries:", sorted(p.name for p in mount.iterdir()))
+                      for candidate in (mount / "sbin/launchd", mount / "System/Library", mount / "usr"):
+                          print("candidate", candidate, candidate.exists())
+                      raise SystemExit(f"stock bluetoothd missing under mounted OS image {mount}")
+                  shutil.copyfile(source, destination)
+                  print("Mounted OS image:", mount)
+                  print("Copied stock bluetoothd:", source.stat().st_size, "bytes")
+              finally:
+                  subprocess.run(["hdiutil", "detach", dev], check=False)
           digest = hashlib.sha256(destination.read_bytes()).hexdigest()
           print("stock bluetoothd SHA-256:", digest)
           print("stock bluetoothd bytes:", destination.stat().st_size)
