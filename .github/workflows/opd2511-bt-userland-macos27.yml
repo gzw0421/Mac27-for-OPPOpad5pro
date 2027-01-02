@@ -32,7 +32,8 @@ jobs:
           git -C ws/UniXNU fetch --depth 1 origin "$UNIXNU_SHA"
           git -C ws/UniXNU checkout --detach FETCH_HEAD
           test "$(git -C ws/UniXNU rev-parse HEAD)" = "$UNIXNU_SHA"
-          test -f ws/UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp
+          test -f ws/UniXNU/scripts/unixnu/ipsw.py
+          test -f ws/UniXNU/scripts/trust-append-module.py
           git init ws/UniXNU-iceland
           git -C ws/UniXNU-iceland remote add origin https://github.com/zhangxucheng018/UniXNU-iceland.git
           git -C ws/UniXNU-iceland fetch --depth 1 origin "$ICELAND_SHA"
