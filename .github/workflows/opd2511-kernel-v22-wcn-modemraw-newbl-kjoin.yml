@@ -1428,17 +1428,14 @@ jobs:
           IGFzc2VydCBvbGRfYmxvY2sgaW4gbWMsICJvbGRfYmxvY2sgbm90IGZvdW5kIGluIG53X21haW5s
           aW5lLmMiCiAgICBtYyA9IG1jLnJlcGxhY2Uob2xkX2Jsb2NrLCBuZXdfYmxvY2ssIDEpCiAgICBt
           YWluX2Mud3JpdGVfdGV4dChtYykKICAgIHByaW50KCJQQVRDSEVEIG53X21haW5saW5lLmMiKQoK
-          IyA3LiBUaGUgcGlubmVkIDQ2MDBlYzJhIHBMb2cgdXNlcyBhIGRpZmZlcmVudCBmaWx0ZXI6IGFs
-          d2F5cyBrZWVwIGtqb2luIGxpbmVzLgpydF9jcHAgPSBJQ0VMQU5EIC8gInBhY2thZ2Uvd2lmaS9J
-          Y2VsYW5kV2lmaVJ1bnRpbWUuY3BwIgpydCA9IHJ0X2NwcC5yZWFkX3RleHQoZW5jb2Rpbmc9InV0
-          Zi04IikKb2xkX2xvZyA9ICcgICAgaWYgKGxldmVsIDw9IDQgfHwgKGxldmVsIDw9IDYgJiYgbkxv
-          ZyA8IDI0MHUpKSB7JwpuZXdfbG9nID0gJyAgICBpZiAobGV2ZWwgPD0gNCB8fCAobGV2ZWwgPD0g
-          NiAmJiBuTG9nIDwgMjQwdSkgfHwgc3Ryc3RyKGxpbmUsICJ3aWZpOiBram9pbiIpKSB7JwppZiBu
-          ZXdfbG9nIG5vdCBpbiBydDoKICAgIGFzc2VydCBvbGRfbG9nIGluIHJ0LCAicExvZyBmaWx0ZXIg
-          YW5jaG9yIG5vdCBmb3VuZCIKICAgIHJ0ID0gcnQucmVwbGFjZShvbGRfbG9nLCBuZXdfbG9nLCAx
-          KQogICAgcnRfY3BwLndyaXRlX3RleHQocnQsIGVuY29kaW5nPSJ1dGYtOCIpCiAgICBwcmludCgi
-          UEFUQ0hFRCBJY2VsYW5kV2lmaVJ1bnRpbWUgcExvZyBmb3Iga2pvaW4gY2FwdHVyZSIpCnByaW50
-          KCJBTExfS0pPSU5fUEFUQ0hFU19BUFBMSUVEPTEiKQo=
+          IyA3LiBEbyBub3QgcGF0Y2ggdGhlIGtlcm5lbCBwTG9nIChpdHMgc3RyaW5nLmggaGFzIG5vIHN0
+          cnN0cikuCiMgTWFrZSB0aGUga2pvaW4gbWVzc2FnZXMgYWx3YXlzLWxvZ2dlZCBhdCBsZXZlbCA0
+          IGluc3RlYWQuCmZvciBwYXRoIGluIChBVEggLyAic3JjL253X2tlcm5lbF9qb2luLmluYyIsIEFU
+          SCAvICJzcmMvbndfbWFpbmxpbmUuYyIsIEFUSCAvICJzcmMvbndfY2ZnODAyMTFfY29udHJvbC5j
+          Iik6CiAgICB0eHQgPSBwYXRoLnJlYWRfdGV4dChlbmNvZGluZz0idXRmLTgiKQogICAgdHh0ID0g
+          dHh0LnJlcGxhY2UoJ2x4X2xvZyg2LCAid2lmaToga2pvaW4nLCAnbHhfbG9nKDQsICJ3aWZpOiBr
+          am9pbicpCiAgICBwYXRoLndyaXRlX3RleHQodHh0LCBlbmNvZGluZz0idXRmLTgiKQpwcmludCgi
+          S0pPSU5fTE9HX0xFVkVMPTQiKQpwcmludCgiQUxMX0tKT0lOX1BBVENIRVNfQVBQTElFRD0xIikK
           B64
           test -s /tmp/opd2511-apply-kjoin.py
           python3 /tmp/opd2511-apply-kjoin.py
@@ -1447,7 +1444,7 @@ jobs:
           grep -q 'wifi: kjoin fallback queued' checkouts/UniXNU-sheng/drivers/Ath12kWifi/src/nw_mainline.c
           grep -q 'nw_sha256' checkouts/UniXNU-sheng/drivers/Ath12kWifi/src/nw_crypto.h
           grep -q 'src/nw_crypto.c' checkouts/UniXNU-sheng/drivers/Ath12kWifi/tools/sources.txt
-          grep -q 'strstr(line, "wifi: kjoin")' ws/UniXNU-iceland/package/wifi/IcelandWifiRuntime.cpp
+          grep -q 'lx_log(4, "wifi: kjoin' checkouts/UniXNU-sheng/drivers/Ath12kWifi/src/nw_kernel_join.inc
           echo "kernel WPA2 join fallback applied and source-verified"
 
       - name: Pin NativeMetal 46e522aa baseline and apply rebased Adreno 840 M24b patches
