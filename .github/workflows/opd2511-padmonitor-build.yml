@@ -1,0 +1,63 @@
+name: OPD2511 Build PadMonitor (macOS 27.3)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout PadMonitor source
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-iceland
+          ref: bb4926913378b8e175193cefb5f3b9bd6b14f8a1
+          path: src
+
+      - name: Compile PadMonitor for arm64e macOS 27.3
+        run: |
+          set -eux
+          xcode-select -p
+          xcrun --show-sdk-path
+          xcrun --show-sdk-version
+          cd src/tools/PadMonitor
+          mkdir -p build
+          xcrun --sdk macosx clang \
+            -target arm64e-apple-macos27.0 \
+            -isysroot "$(xcrun --show-sdk-path)" \
+            -Os -fobjc-arc -Wall -Wextra -Wno-deprecated-declarations \
+            -I ../PadAudio \
+            -framework Cocoa -framework IOKit -framework CoreGraphics \
+            -framework CoreAudio -framework QuartzCore \
+            main.m -o build/PadMonitor
+          file build/PadMonitor
+          xcrun nm -u build/PadMonitor | head -n 30
+
+      - name: Assemble and ad-hoc sign PadMonitor.app
+        run: |
+          set -eux
+          ROOT="$GITHUB_WORKSPACE"
+          APP="$ROOT/artifacts/PadMonitor.app"
+          mkdir -p "$APP/Contents/MacOS" "$ROOT/artifacts"
+          cp "$ROOT/src/tools/PadMonitor/Info.plist" "$APP/Contents/Info.plist"
+          cp "$ROOT/src/tools/PadMonitor/build/PadMonitor" "$APP/Contents/MacOS/PadMonitor"
+          chmod 755 "$APP/Contents/MacOS/PadMonitor"
+          codesign --force --sign - --pagesize 4096 --identifier com.unixnu.padmonitor --timestamp=none "$APP"
+          codesign --verify --strict --verbose=4 "$APP"
+          codesign --display --verbose=4 "$APP" 2> "$ROOT/artifacts/codesign.txt" || true
+          cat "$ROOT/artifacts/codesign.txt"
+          ditto -c -k --keepParent "$APP" "$ROOT/artifacts/PadMonitor-opd2511-arm64e-macos27.3.zip"
+          shasum -a 256 "$ROOT/artifacts/PadMonitor-opd2511-arm64e-macos27.3.zip" "$APP/Contents/MacOS/PadMonitor" | tee "$ROOT/artifacts/SHA256SUMS.txt"
+
+      - name: Upload PadMonitor package
+        uses: actions/upload-artifact@v4
+        with:
+          name: opd2511-padmonitor-macos27.3
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 30
