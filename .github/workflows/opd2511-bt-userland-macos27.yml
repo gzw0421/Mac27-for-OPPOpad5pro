@@ -20,6 +20,14 @@ jobs:
           which ipsw aea
           ipsw version
 
+      - name: Checkout OPD2511 SoC feed
+        uses: actions/checkout@v4
+        with:
+          repository: ly666hhh/Mac27-for-OPPOpad5pro
+          ref: m24b/native-metal-46e522a
+          path: opd2511-repo
+          sparse-checkout: UniXNU-sm8850-common
+
       - name: Clone pinned UniXNU, device profile, and QcaBluetooth
         run: |
           set -euo pipefail
@@ -34,6 +42,8 @@ jobs:
           test "$(git -C ws/UniXNU rev-parse HEAD)" = "$UNIXNU_SHA"
           test -f ws/UniXNU/scripts/unixnu/ipsw.py
           test -f ws/UniXNU/scripts/trust-append-module.py
+          cp -a opd2511-repo/UniXNU-sm8850-common ws/UniXNU-sm8850-common
+          test -f ws/UniXNU-sm8850-common/feeds.toml || test -d ws/UniXNU-sm8850-common
           git init ws/UniXNU-iceland
           git -C ws/UniXNU-iceland remote add origin https://github.com/zhangxucheng018/UniXNU-iceland.git
           git -C ws/UniXNU-iceland fetch --depth 1 origin "$ICELAND_SHA"
